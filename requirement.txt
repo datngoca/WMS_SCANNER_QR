@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+opencv-python
+pyzbar
+numpy
+python-multipart
+uvicorn[standard]
+pymysql

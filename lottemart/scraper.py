@@ -1,0 +1,263 @@
+import json
+import logging
+import re
+from typing import Any, Dict, List, Optional, Tuple
+import urllib.request
+import urllib.error
+
+logger = logging.getLogger(__name__)
+
+class LotteMartScraper:
+    """
+    Client tương tác trực tiếp với API của LOTTE Mart Việt Nam (lottemart.vn).
+    Hỗ trợ tra cứu theo SKU, lấy thông tin chi tiết và tự động tìm các quy cách
+    liên quan (sữa lẻ, sữa lốc, thùng, lon lẻ...) để đưa vào productUnits.
+    """
+
+    BASE_URL = "https://www.lottemart.vn"
+    DEFAULT_HEADERS = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        )
+    }
+
+    # Danh sách các thương hiệu phổ biến để đối chiếu chính xác
+    KNOWN_BRANDS = [
+        "vinamilk", "th true milk", "th true tea", "th", "dutch lady", "cô gái hà lan",
+        "milo", "nestle", "lof", "kun", "dalat milk", "meiji", "nutifood", "vpmilk",
+        "coca cola", "cocacola", "coca", "pepsi", "7up", "mirinda", "aquafina",
+        "tiger", "heineken", "bia sài gòn", "bia saigon", "sabeco", "habeco", "sapporo", "tuborg",
+        "chinsu", "chin su", "maggi", "knorr", "omachi", "hảo hảo", "hao hao",
+        "pantene", "clear", "head & shoulders", "sunsilk", "dove", "lifebuoy"
+    ]
+
+    def __init__(self, store_code: str = "nsg", locale: str = "vi", timeout: int = 15):
+        self.store_code = store_code
+        self.locale = locale
+        self.timeout = timeout
+
+    @property
+    def api_prefix(self) -> str:
+        return f"{self.BASE_URL}/v1/p/mart/es/{self.locale}_{self.store_code}"
+
+    def search_by_skus(self, skus: List[str], limit: Optional[int] = None) -> List[Dict[str, Any]]:
+        """
+        Tìm kiếm danh sách sản phẩm theo danh sách mã SKU qua facet_filters.
+        """
+        if not skus:
+            return []
+
+        url = f"{self.api_prefix}/products/search"
+        clean_skus = [str(s).strip() for s in skus if str(s).strip()]
+        if not clean_skus:
+            return []
+
+        payload = {
+            "limit": limit or len(clean_skus),
+            "offset": 1,
+            "facet_filters": {
+                "sku": clean_skus
+            }
+        }
+
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=self.DEFAULT_HEADERS,
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("data", {}).get("items", [])
+        except urllib.error.HTTPError as e:
+            logger.error("HTTP Error %s searching SKUs: %s", e.code, e.reason)
+            return []
+        except Exception as e:
+            logger.error("Error searching SKUs: %s", e)
+            return []
+
+    def search_by_query(self, query: str, limit: int = 15) -> List[Dict[str, Any]]:
+        """
+        Tìm kiếm sản phẩm theo từ khóa văn bản (dùng để tìm quy cách lẻ, lốc, thùng).
+        """
+        url = f"{self.api_prefix}/products/search"
+        payload = {
+            "limit": limit,
+            "offset": 1,
+            "where": {
+                "query": query
+            }
+        }
+        try:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=self.DEFAULT_HEADERS,
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("data", {}).get("items", [])
+        except Exception as e:
+            logger.error("Error searching by query '%s': %s", query, e)
+            return []
+
+    def get_product_detail(self, product_id: int | str) -> Optional[Dict[str, Any]]:
+        """
+        Lấy thông tin chi tiết của sản phẩm qua product_id.
+        """
+        url = f"{self.api_prefix}/products/{product_id}/detail"
+        try:
+            req = urllib.request.Request(url, headers=self.DEFAULT_HEADERS, method="GET")
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                return data.get("data")
+        except urllib.error.HTTPError as e:
+            logger.error("HTTP Error %s getting detail ID %s: %s", e.code, product_id, e.reason)
+            return None
+        except Exception as e:
+            logger.error("Error getting detail for ID %s: %s", product_id, e)
+            return None
+
+    def find_related_packaging_units(self, product: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """
+        Tự động tìm kiếm các quy cách khác (sữa lẻ, lốc, thùng, lon lẻ...) của sản phẩm.
+        """
+        name = product.get("name", "")
+        sku = str(product.get("sku") or "")
+        brand = (product.get("custom_attribute") or {}).get("brand") or product.get("brand")
+
+        base_name = self._clean_base_name(name)
+        if not base_name:
+            return []
+
+        candidates = self.search_by_query(base_name, limit=15)
+        matched = []
+        seen_skus = {sku}
+
+        for c in candidates:
+            c_sku = str(c.get("sku") or "")
+            c_name = c.get("name", "")
+            if not c_sku or c_sku in seen_skus:
+                continue
+
+            if self._is_variant_match(name, c_name, brand):
+                matched.append(c)
+                seen_skus.add(c_sku)
+
+        return matched
+
+    def fetch_product_by_sku(self, sku: str, find_units: bool = True) -> Optional[Dict[str, Any]]:
+        """
+        Tìm kiếm và lấy dữ liệu chi tiết của 1 sản phẩm theo SKU.
+        Nếu find_units=True, tự động tìm thêm các quy cách liên quan (lẻ, lốc, thùng).
+        """
+        items = self.search_by_skus([sku])
+        if not items:
+            return None
+
+        item = items[0]
+        prod_id = item.get("id")
+        if prod_id:
+            detail = self.get_product_detail(prod_id)
+            if detail:
+                combined = {**item, **detail}
+                if "custom_attribute" in detail and detail["custom_attribute"]:
+                    combined["custom_attribute"] = detail["custom_attribute"]
+                item = combined
+
+        if find_units:
+            related_units = self.find_related_packaging_units(item)
+            item["_related_units"] = related_units
+
+        return item
+
+    def fetch_products_by_skus(self, skus: List[str], find_units: bool = True) -> List[Dict[str, Any]]:
+        """
+        Lấy dữ liệu chi tiết cho danh sách nhiều SKU.
+        """
+        items = self.search_by_skus(skus)
+        results = []
+        for item in items:
+            prod_id = item.get("id")
+            if prod_id:
+                detail = self.get_product_detail(prod_id)
+                if detail:
+                    combined = {**item, **detail}
+                    if "custom_attribute" in detail and detail["custom_attribute"]:
+                        combined["custom_attribute"] = detail["custom_attribute"]
+                    item = combined
+
+            if find_units:
+                item["_related_units"] = self.find_related_packaging_units(item)
+
+            results.append(item)
+        return results
+
+    @classmethod
+    def _clean_base_name(cls, name: str) -> str:
+        """Loại bỏ các từ khóa quy cách đóng gói để lấy tên cốt lõi của sản phẩm."""
+        cleaned = re.sub(
+            r'\b(?:thùng|thung|lốc|loc)\s*\d*\s*(?:hộp|hop|lon|chai|gói|goi|ly|bịch|bich)?\b',
+            '',
+            name,
+            flags=re.IGNORECASE
+        )
+        cleaned = re.sub(r'\b(?:lon|hộp|hop|chai|gói|goi|ly|bịch|bich)\b', '', cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r'\(.*?\)', '', cleaned)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        return cleaned
+
+    @classmethod
+    def _is_variant_match(cls, orig_name: str, candidate_name: str, brand: Optional[str] = None) -> bool:
+        """
+        Kiểm tra xem candidate_name có cùng dòng sản phẩm với orig_name không.
+        """
+        o_low = orig_name.lower().replace("-", " ")
+        c_low = candidate_name.lower().replace("-", " ")
+
+        # 1. Đối chiếu Brand nếu có trong metadata
+        if brand and str(brand).strip().lower() not in ["no", "none", ""]:
+            b_low = str(brand).strip().lower().replace("-", " ")
+            if b_low not in c_low and b_low in o_low:
+                return False
+
+        # 2. Đối chiếu các thương hiệu phổ biến trong tên sản phẩm
+        for kb in cls.KNOWN_BRANDS:
+            in_orig = kb in o_low
+            in_cand = kb in c_low
+            if in_orig != in_cand:
+                return False
+
+        # 3. Kiểm tra các từ khóa phân biệt hương vị / loại sản phẩm
+        distinguishing_keywords = [
+            "không đường", "khong duong", "ít đường", "it duong", "có đường", "co duong",
+            "nguyên kem", "nguyen kem", "tách béo", "tach beo",
+            "nguyên bản", "nguyen ban", "light", "zero", "plus",
+            "crystal", "sleek", "soju",
+            "hạnh nhân", "hanh nhan", "óc chó", "oc cho", "đậu đỏ", "dau do", "bắp", "bap",
+            "dâu", "dau", "cam", "nho", "socola", "lúa mạch", "lua mach",
+            "yến mạch", "yen mach", "green farm", "dielac", "optimum", "a2", "hilo"
+        ]
+        for kw in distinguishing_keywords:
+            in_orig = kw in o_low
+            in_cand = kw in c_low
+            if in_orig != in_cand:
+                return False
+
+        # 4. Kiểm tra dung tích / thể tích (ví dụ: 180ml, 110ml, 320ml, 250ml, 1L...)
+        vol_match = re.search(r'(\d+(?:\.\d+)?\s*(?:ml|l|g|kg))\b', o_low)
+        if vol_match:
+            target_vol = vol_match.group(1).replace(" ", "")
+            c_vol_match = re.search(r'(\d+(?:\.\d+)?\s*(?:ml|l|g|kg))\b', c_low)
+            if c_vol_match:
+                c_vol = c_vol_match.group(1).replace(" ", "")
+                if target_vol != c_vol:
+                    return False
+
+        return True
