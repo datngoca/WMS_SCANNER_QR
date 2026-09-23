@@ -3,7 +3,6 @@ from fastapi.middleware.cors import CORSMiddleware
 import cv2
 import re
 import numpy as np
-from pyzbar.pyzbar import decode
 import logging
 from typing import Optional, Dict, Any
 
@@ -27,21 +26,55 @@ app.add_middleware(
 # Khởi tạo scraper Lotte Mart (chi nhánh mặc định Nam Sài Gòn)
 scraper = LotteMartScraper(store_code="nsg")
 
+try:
+    from pyzbar.pyzbar import decode
+    has_pyzbar = True
+except (ImportError, Exception):
+    decode = None
+    has_pyzbar = False
+    logger.warning("Thư viện pyzbar/zbar không tìm thấy trên hệ thống. Sử dụng OpenCV Barcode/QR detector làm fallback.")
+
+barcode_detector = cv2.barcode.BarcodeDetector() if hasattr(cv2, 'barcode') and hasattr(cv2.barcode, 'BarcodeDetector') else None
+qr_detector = cv2.QRCodeDetector() if hasattr(cv2, 'QRCodeDetector') else None
+
 def decode_barcode(image):
     # 1. Chuyển sang ảnh xám
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     
-    # 2. Thử giải mã trực tiếp
-    barcodes = decode(gray)
-    if barcodes:
-        return barcodes[0].data.decode("utf-8"), barcodes[0].type
-        
-    # 3. Tăng cường độ tương phản (CLAHE) nếu ảnh bị mờ/lóa sáng
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    enhanced = clahe.apply(gray)
-    barcodes = decode(enhanced)
-    if barcodes:
-        return barcodes[0].data.decode("utf-8"), barcodes[0].type
+    # 2. Thử giải mã bằng pyzbar nếu có thư viện
+    if has_pyzbar and decode is not None:
+        try:
+            barcodes = decode(gray)
+            if barcodes:
+                return barcodes[0].data.decode("utf-8"), barcodes[0].type
+                
+            # Tăng cường độ tương phản (CLAHE) nếu ảnh bị mờ/lóa sáng
+            clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+            enhanced = clahe.apply(gray)
+            barcodes = decode(enhanced)
+            if barcodes:
+                return barcodes[0].data.decode("utf-8"), barcodes[0].type
+        except Exception:
+            pass
+
+    # 3. Fallback sang OpenCV Barcode & QR code detector
+    if barcode_detector is not None:
+        try:
+            ret, texts, types, _ = barcode_detector.detectAndDecodeWithType(gray)
+            if ret:
+                for t, tp in zip(texts, types):
+                    if t:
+                        return t, tp
+        except Exception:
+            pass
+
+    if qr_detector is not None:
+        try:
+            qr_text, _, _ = qr_detector.detectAndDecode(gray)
+            if qr_text:
+                return qr_text, "QRCODE"
+        except Exception:
+            pass
 
     return None, None
 

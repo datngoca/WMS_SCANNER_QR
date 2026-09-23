@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 import urllib.request
 import urllib.error
 
@@ -107,7 +107,7 @@ class LotteMartScraper:
             logger.error("Error searching by query '%s': %s", query, e)
             return []
 
-    def get_product_detail(self, product_id: int | str) -> Optional[Dict[str, Any]]:
+    def get_product_detail(self, product_id: Union[int, str]) -> Optional[Dict[str, Any]]:
         """
         Lấy thông tin chi tiết của sản phẩm qua product_id.
         """
