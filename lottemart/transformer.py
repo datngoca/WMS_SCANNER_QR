@@ -168,15 +168,21 @@ def build_product_units(raw: Dict[str, Any], related_items: Optional[List[Dict[s
 
     unit_entries = []
     seen_skus = set()
+    seen_exchange_values = set()
 
     for item in all_items:
         sku = str(item.get("sku") or "").strip()
         if not sku or sku in seen_skus:
             continue
-        seen_skus.add(sku)
 
         name = item.get("name", "")
         _, exchange_val = parse_unit_info(name)
+        # Không bao giờ gộp 2 sản phẩm có cùng hệ số quy đổi (ví dụ 2 chai lẻ cùng exchangeValue=1.0)
+        if exchange_val in seen_exchange_values:
+            continue
+
+        seen_skus.add(sku)
+        seen_exchange_values.add(exchange_val)
         price = extract_price(item)
         barcode = str(item.get("barcode") or sku)
         unit_img, _, _ = extract_images(item)
@@ -221,6 +227,94 @@ def build_product_units(raw: Dict[str, Any], related_items: Optional[List[Dict[s
         })
 
     return product_units
+
+
+def extract_variant_group_and_label(name: str, brand: Optional[str] = None) -> Tuple[str, str]:
+    """
+    Sinh mã nhóm biến thể (variantGroup, VD: 'DASANI', 'PEPSI') và nhãn phân loại ngắn (variantLabel, VD: 'Chai 510ml', 'Zero Calo 320ml').
+    """
+    clean_name = (name or "").strip()
+    low = clean_name.lower()
+
+    # 1. Tạo nhãn phân loại ngắn từ hương vị + dung tích
+    parts: List[str] = []
+    flavor_patterns = [
+        (r'zero\s*calo|không\s*calo', 'Zero Calo'),
+        (r'không\s*đường|khong\s*duong', 'Không đường'),
+        (r'ít\s*đường|it\s*duong', 'Ít đường'),
+        (r'có\s*đường|co\s*duong', 'Có đường'),
+        (r'vị\s*chanh|chanh', 'Vị chanh'),
+        (r'vị\s*dâu|dâu', 'Vị dâu'),
+        (r'vị\s*cam|cam', 'Vị cam'),
+        (r'socola|chocolate', 'Socola'),
+        (r'nguyên\s*bản', 'Nguyên bản'),
+        (r'light', 'Light'),
+    ]
+    for pat, label in flavor_patterns:
+        if re.search(pat, low):
+            parts.append(label)
+            break
+
+    vol_m = re.search(r'(\d+(?:[.,]\d+)?\s*(?:ml|lít|lit|l|kg|gr|g))\b', clean_name, flags=re.IGNORECASE)
+    if vol_m:
+        parts.append(vol_m.group(1).replace(" ", ""))
+
+    variant_label = " · ".join(parts) if parts else clean_name[:40]
+
+    # 2. Tạo variantGroup chuẩn hóa (UPPER-ASCII) từ tên cốt lõi bỏ dung tích & hương vị
+    base = re.sub(r'\b(?:thùng|thung|lốc|loc)\s*\d*\b', '', clean_name, flags=re.IGNORECASE)
+    base = re.sub(r'\b\d+(?:[.,]\d+)?\s*(?:ml|lít|lit|l|kg|gr|g)\b', '', base, flags=re.IGNORECASE)
+    base = re.sub(r'\b(?:lon|chai|hộp|hop|gói|goi|ly|bịch|bich|zero|calo|không|đường|ít|có|vị|chanh|dâu|cam)\b', '', base, flags=re.IGNORECASE)
+    base = re.sub(r'\s+', ' ', base).strip()
+    if not base and brand:
+        base = str(brand).strip()
+
+    # ASCII slug uppercase
+    import unicodedata
+    slug = base.replace('đ', 'd').replace('Đ', 'D')
+    slug = ''.join(c for c in unicodedata.normalize('NFD', slug) if unicodedata.category(c) != 'Mn')
+    slug = re.sub(r'[^a-zA-Z0-9]+', '-', slug).strip('-').upper()[:60]
+    return slug or "DEFAULT", variant_label
+
+
+def build_related_variants(
+    raw: Dict[str, Any],
+    related_variants: Optional[List[Dict[str, Any]]],
+    variant_group: str,
+) -> List[Dict[str, Any]]:
+    """
+    Chuyển danh sách biến thể cùng dòng (VD: Pepsi Zero Calo, Dasani 1.5L...) sang cấu trúc có ảnh riêng,
+    tên phân loại ngắn, giá bán và SKU để React hiển thị cho người dùng tick chọn tạo nhanh.
+    """
+    if not related_variants:
+        return []
+
+    main_sku = str(raw.get("sku") or "").strip()
+    brand = (raw.get("custom_attribute") or {}).get("brand") or raw.get("brand")
+    out: List[Dict[str, Any]] = []
+    seen = {main_sku}
+
+    for v in related_variants:
+        v_sku = str(v.get("sku") or "").strip()
+        if not v_sku or v_sku in seen:
+            continue
+        seen.add(v_sku)
+        v_name = str(v.get("name") or "").strip()
+        _, v_label = extract_variant_group_and_label(v_name, brand)
+        v_img, _, _ = extract_images(v)
+        v_price = extract_price(v)
+        out.append({
+            "sku": v_sku,
+            "barcode": str(v.get("barcode") or v_sku),
+            "name": v_name,
+            "variantGroup": variant_group,
+            "variantLabel": v_label,
+            "price": v_price,
+            "imageUrl": v_img,
+            "exchangeValue": 1.0,
+        })
+
+    return out
 
 def transform_to_schema(raw: Dict[str, Any]) -> Dict[str, Any]:
     """
@@ -369,15 +463,26 @@ def transform_to_schema(raw: Dict[str, Any]) -> Dict[str, Any]:
     # 6. Images: Trích xuất ảnh chính chất lượng cao và danh sách toàn bộ ảnh gallery
     main_image, all_images, thumbnail = extract_images(raw)
 
+    # 7. Variant Group & Related Variants (Phân loại cùng dòng có ảnh riêng)
+    variant_group, variant_label = extract_variant_group_and_label(name, brand)
+    related_variants = build_related_variants(
+        raw,
+        raw.get("_related_variants"),
+        variant_group,
+    )
+
     return {
         "sku": sku,
         "name": name,
+        "variantGroup": variant_group,
+        "variantLabel": variant_label,
         "imageUrl": main_image,
         "images": all_images,
         "thumbnailUrl": thumbnail,
         "categories": category_ids,
         "description": description,
         "productUnits": product_units,
+        "relatedVariants": related_variants,
         "specs": specs,
         "detailedSpecs": detailed_specs,
         "options": options

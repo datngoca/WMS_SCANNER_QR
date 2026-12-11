@@ -292,4 +292,15 @@ def sync_product_categories_and_units(product_data: Dict[str, Any], raw_data: Di
         pu["unitName"] = u_name
         pu["unitCode"] = u_code
 
+    # 3. Đồng bộ đơn vị tính cho từng biến thể cùng dòng (relatedVariants)
+    for rv in product_data.get("relatedVariants") or []:
+        rv_name = rv.get("name") or ""
+        u_name, u_code = detect_unit_name_and_code(rv_name, 1.0, specs)
+        real_unit_id = resolve_or_create_unit(u_name, u_code)
+        rv["unitId"] = real_unit_id
+        rv["unitName"] = u_name
+        rv["unitCode"] = u_code
+        if cat_ids:
+            rv["categories"] = [cat_ids[-1]]
+
     return product_data

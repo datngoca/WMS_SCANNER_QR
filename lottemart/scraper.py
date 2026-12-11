@@ -30,6 +30,10 @@ class LotteMartScraper:
         "vinamilk", "th true milk", "th true tea", "th", "dutch lady", "cô gái hà lan",
         "milo", "nestle", "lof", "kun", "dalat milk", "meiji", "nutifood", "vpmilk",
         "coca cola", "cocacola", "coca", "pepsi", "7up", "mirinda", "aquafina",
+        "dasani", "lavie", "la vie", "satori", "sapuwa", "vĩnh hảo", "vinh hao",
+        "evian", "pocari", "revive", "sting", "red bull", "redbull", "sprite", "fanta",
+        "twister", "fuzetea", "c2", "number 1", "dr thanh", "oishi", "orion", "kinh đô",
+        "kinh do", "one one", "cosy", "solite", "omo", "ariel", "downy", "comfort", "sunlight",
         "tiger", "heineken", "bia sài gòn", "bia saigon", "sabeco", "habeco", "sapporo", "tuborg",
         "chinsu", "chin su", "maggi", "knorr", "omachi", "hảo hảo", "hao hao",
         "pantene", "clear", "head & shoulders", "sunsilk", "dove", "lifebuoy"
@@ -124,38 +128,58 @@ class LotteMartScraper:
             logger.error("Error getting detail for ID %s: %s", product_id, e)
             return None
 
-    def find_related_packaging_units(self, product: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def find_related_packaging_units(self, product: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
-        Tự động tìm kiếm các quy cách khác (sữa lẻ, lốc, thùng, lon lẻ...) của sản phẩm.
+        Phân tách rõ ràng:
+        1. packaging_units: cùng 1 sản phẩm/hương vị/dung tích nhưng KHÁC quy cách đóng gói (lẻ, lốc, thùng).
+        2. sibling_variants: các phân loại / biến thể cùng dòng (VD: Pepsi Zero Calo vs Pepsi Thường, Dasani 1.5L vs 510ml) có đơn vị lẻ (exchangeValue == 1).
         """
         name = product.get("name", "")
         sku = str(product.get("sku") or "")
         brand = (product.get("custom_attribute") or {}).get("brand") or product.get("brand")
 
         base_name = self._clean_base_name(name)
-        if not base_name:
-            return []
+        broad_name = self._clean_broad_line_name(name)
+        if not base_name and not broad_name:
+            return [], []
 
-        candidates = self.search_by_query(base_name, limit=15)
-        matched = []
-        seen_skus = {sku}
+        candidates: List[Dict[str, Any]] = []
+        seen_raw = {sku}
+
+        for q in dict.fromkeys(q for q in [base_name, broad_name] if q):
+            for c in self.search_by_query(q, limit=15):
+                c_sku = str(c.get("sku") or "")
+                if c_sku and c_sku not in seen_raw:
+                    candidates.append(c)
+                    seen_raw.add(c_sku)
+
+        packaging_units: List[Dict[str, Any]] = []
+        sibling_variants: List[Dict[str, Any]] = []
+
+        is_orig_pack = bool(re.search(r'\b(?:thùng|thung|lốc|loc)\b', name.lower()))
 
         for c in candidates:
-            c_sku = str(c.get("sku") or "")
             c_name = c.get("name", "")
-            if not c_sku or c_sku in seen_skus:
-                continue
+            c_low = c_name.lower()
+            is_cand_pack = bool(re.search(r'\b(?:thùng|thung|lốc|loc)\b', c_low))
 
-            if self._is_variant_match(name, c_name, brand):
-                matched.append(c)
-                seen_skus.add(c_sku)
+            if self._is_exact_same_product(name, c_name, brand):
+                # Chỉ đưa vào productUnits nếu KHÁC cấp đóng gói (lẻ <-> lốc/thùng)
+                if is_orig_pack != is_cand_pack or (is_orig_pack and is_cand_pack):
+                    packaging_units.append(c)
+                else:
+                    # Cùng tên/dung tích, cùng là lẻ (exchangeValue=1) nhưng khác SKU -> biến thể / mẫu khác
+                    sibling_variants.append(c)
+            elif not is_cand_pack and self._is_same_product_line(name, c_name, brand):
+                # Khác hương vị hoặc khác dung tích, là đơn vị bán lẻ -> biến thể cùng dòng
+                sibling_variants.append(c)
 
-        return matched
+        return packaging_units, sibling_variants[:10]
 
     def fetch_product_by_sku(self, sku: str, find_units: bool = True) -> Optional[Dict[str, Any]]:
         """
         Tìm kiếm và lấy dữ liệu chi tiết của 1 sản phẩm theo SKU.
-        Nếu find_units=True, tự động tìm thêm các quy cách liên quan (lẻ, lốc, thùng).
+        Nếu find_units=True, tự động tách rõ quy cách đóng gói (lẻ/lốc/thùng) và biến thể cùng dòng (variants).
         """
         items = self.search_by_skus([sku])
         if not items:
@@ -172,8 +196,9 @@ class LotteMartScraper:
                 item = combined
 
         if find_units:
-            related_units = self.find_related_packaging_units(item)
+            related_units, related_variants = self.find_related_packaging_units(item)
             item["_related_units"] = related_units
+            item["_related_variants"] = related_variants
 
         return item
 
@@ -194,7 +219,9 @@ class LotteMartScraper:
                     item = combined
 
             if find_units:
-                item["_related_units"] = self.find_related_packaging_units(item)
+                related_units, related_variants = self.find_related_packaging_units(item)
+                item["_related_units"] = related_units
+                item["_related_variants"] = related_variants
 
             results.append(item)
         return results
@@ -214,9 +241,59 @@ class LotteMartScraper:
         return cleaned
 
     @classmethod
-    def _is_variant_match(cls, orig_name: str, candidate_name: str, brand: Optional[str] = None) -> bool:
+    def _clean_broad_line_name(cls, name: str) -> str:
+        """Lấy tên dòng sản phẩm rộng hơn (bỏ dung tích & hương vị) để tìm các biến thể cùng dòng."""
+        cleaned = cls._clean_base_name(name)
+        cleaned = re.sub(r'\b\d+(?:[.,]\d+)?\s*(?:ml|l|lít|lit|g|gr|gram|kg)\b', '', cleaned, flags=re.IGNORECASE)
+        for kw in [
+            "không đường", "khong duong", "ít đường", "it duong", "có đường", "co duong",
+            "zero calo", "zero", "light", "không calo", "vị chanh", "chanh", "dâu", "cam", "nho", "socola"
+        ]:
+            cleaned = re.sub(re.escape(kw), '', cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        return cleaned
+
+    @classmethod
+    def _is_exact_same_product(cls, orig_name: str, candidate_name: str, brand: Optional[str] = None) -> bool:
         """
-        Kiểm tra xem candidate_name có cùng dòng sản phẩm với orig_name không.
+        Kiểm tra nghiêm ngặt: cùng thương hiệu, cùng hương vị/loại VÀ cùng dung tích
+        (dùng để ghép đơn vị quy đổi Lẻ / Lốc / Thùng).
+        """
+        if not cls._is_same_product_line(orig_name, candidate_name, brand):
+            return False
+
+        o_low = orig_name.lower().replace("-", " ")
+        c_low = candidate_name.lower().replace("-", " ")
+
+        distinguishing_keywords = [
+            "không đường", "khong duong", "ít đường", "it duong", "có đường", "co duong",
+            "nguyên kem", "nguyen kem", "tách béo", "tach beo",
+            "nguyên bản", "nguyen ban", "light", "zero", "plus", "calo",
+            "crystal", "sleek", "soju",
+            "hạnh nhân", "hanh nhan", "óc chó", "oc cho", "đậu đỏ", "dau do", "bắp", "bap",
+            "dâu", "dau", "cam", "nho", "chanh", "socola", "lúa mạch", "lua mach",
+            "yến mạch", "yen mach", "green farm", "dielac", "optimum", "a2", "hilo"
+        ]
+        for kw in distinguishing_keywords:
+            if (kw in o_low) != (kw in c_low):
+                return False
+
+        vol_match = re.search(r'(\d+(?:[.,]\d+)?\s*(?:ml|l|lít|lit|g|kg))\b', o_low)
+        c_vol_match = re.search(r'(\d+(?:[.,]\d+)?\s*(?:ml|l|lít|lit|g|kg))\b', c_low)
+        if vol_match and c_vol_match:
+            if vol_match.group(1).replace(" ", "") != c_vol_match.group(1).replace(" ", ""):
+                return False
+        elif vol_match or c_vol_match:
+            # Một bên có dung tích, bên kia không có -> không chắc chắn cùng quy cách
+            return False
+
+        return True
+
+    @classmethod
+    def _is_same_product_line(cls, orig_name: str, candidate_name: str, brand: Optional[str] = None) -> bool:
+        """
+        Kiểm tra xem candidate_name có thuộc cùng thương hiệu / dòng sản phẩm với orig_name không
+        (dùng để gợi ý các biến thể cùng dòng như Pepsi Thường vs Pepsi Zero, Dasani 510ml vs 1.5L).
         """
         o_low = orig_name.lower().replace("-", " ")
         c_low = candidate_name.lower().replace("-", " ")
@@ -224,7 +301,7 @@ class LotteMartScraper:
         # 1. Đối chiếu Brand nếu có trong metadata
         if brand and str(brand).strip().lower() not in ["no", "none", ""]:
             b_low = str(brand).strip().lower().replace("-", " ")
-            if b_low not in c_low and b_low in o_low:
+            if b_low in o_low and b_low not in c_low:
                 return False
 
         # 2. Đối chiếu các thương hiệu phổ biến trong tên sản phẩm
@@ -234,30 +311,24 @@ class LotteMartScraper:
             if in_orig != in_cand:
                 return False
 
-        # 3. Kiểm tra các từ khóa phân biệt hương vị / loại sản phẩm
-        distinguishing_keywords = [
-            "không đường", "khong duong", "ít đường", "it duong", "có đường", "co duong",
-            "nguyên kem", "nguyen kem", "tách béo", "tach beo",
-            "nguyên bản", "nguyen ban", "light", "zero", "plus",
-            "crystal", "sleek", "soju",
-            "hạnh nhân", "hanh nhan", "óc chó", "oc cho", "đậu đỏ", "dau do", "bắp", "bap",
-            "dâu", "dau", "cam", "nho", "socola", "lúa mạch", "lua mach",
-            "yến mạch", "yen mach", "green farm", "dielac", "optimum", "a2", "hilo"
-        ]
-        for kw in distinguishing_keywords:
-            in_orig = kw in o_low
-            in_cand = kw in c_low
-            if in_orig != in_cand:
-                return False
-
-        # 4. Kiểm tra dung tích / thể tích (ví dụ: 180ml, 110ml, 320ml, 250ml, 1L...)
-        vol_match = re.search(r'(\d+(?:\.\d+)?\s*(?:ml|l|g|kg))\b', o_low)
-        if vol_match:
-            target_vol = vol_match.group(1).replace(" ", "")
-            c_vol_match = re.search(r'(\d+(?:\.\d+)?\s*(?:ml|l|g|kg))\b', c_low)
-            if c_vol_match:
-                c_vol = c_vol_match.group(1).replace(" ", "")
-                if target_vol != c_vol:
-                    return False
-
-        return True
+        # 3. Kiểm tra trùng lặp từ khóa đặc trưng (bỏ các từ danh mục chung như nước, tinh khiết, sữa...)
+        generic_words = {
+            "nước", "nuoc", "tinh", "khiết", "khiet", "khoáng", "khoang", "uống", "uong",
+            "ngọt", "ngot", "có", "co", "ga", "giải", "giai", "khát", "khat",
+            "sữa", "sua", "tươi", "tuoi", "tiệt", "tiet", "trùng", "trung",
+            "bánh", "banh", "kẹo", "keo", "mì", "mi", "ăn", "an", "liền", "lien",
+            "dầu", "dau", "gội", "goi", "tắm", "tam", "giặt", "giat", "xả", "xa",
+            "bình", "binh", "chai", "lon", "hộp", "hop", "gói", "goi", "túi", "tui"
+        }
+        o_tokens = {
+            t for t in re.findall(r'[a-zA-ZÀ-ỹ0-9]{2,}', cls._clean_broad_line_name(orig_name).lower())
+            if not t.isdigit() and t not in generic_words
+        }
+        c_tokens = {
+            t for t in re.findall(r'[a-zA-ZÀ-ỹ0-9]{2,}', cls._clean_broad_line_name(candidate_name).lower())
+            if not t.isdigit() and t not in generic_words
+        }
+        if not o_tokens or not c_tokens:
+            return False
+        overlap = o_tokens & c_tokens
+        return len(overlap) >= 1
