@@ -1,0 +1,37 @@
+name: Deploy WMS Scanner Service to VPS
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Package Scanner Files
+        run: tar -czf scanner.tar.gz main.py requirement.txt lottemart
+
+      - name: Setup SSH Key
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Upload & Rebuild Scanner Container
+        run: |
+          scp -i ~/.ssh/deploy_key scanner.tar.gz "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}:/tmp/wms-scanner.tar.gz"
+          ssh -i ~/.ssh/deploy_key "${{ secrets.VPS_USER }}@${{ secrets.VPS_HOST }}" "
+            set -e
+            tar -xzf /tmp/wms-scanner.tar.gz -C /opt/wms-stack/scanner
+            rm -f /tmp/wms-scanner.tar.gz
+            cd /opt/wms-stack
+            sudo docker compose up -d --build wms-scanner
+            sleep 3
+            curl -fsS 'http://127.0.0.1:8086/openapi.json' > /dev/null
+            echo 'Scanner service deployed & healthy!'
+          "
